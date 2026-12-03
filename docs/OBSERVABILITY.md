@@ -8,7 +8,7 @@ SCIO can be watched in three layers. Each answers a different question, and none
 | 2. A trace viewer | each model call: latency, tokens, model, cost |
 | 3. The dashboard | SCIO's own state machine: which step each thread is on, what stop waits for you, cost by role and feature |
 
-The CLI views (`scio status`, `scio report`) cover the same ground as the dashboard, one command at a time. They are described at the end.
+The CLI views (`scio status`, `scio report`) cover the same ground as the dashboard, one command at a time. They are described in section 4. Section 5 covers the events file and the workflow numbers `scripts/metrics.py` computes from it.
 
 On this machine, run SCIO as `uv run python -m scio ...`, never through the `scio` launcher. Windows Application Control blocks the venv's `scio.exe` (CLAUDE.md, I-075). Behind the corporate proxy, set `UV_SYSTEM_CERTS=1` for every `uv` command.
 
@@ -142,6 +142,50 @@ uv run python -m scio report --thread build-myproduct-m1 # one thread's report
 - `scio status --product DIR` prints the product's `.scio/product/progress.json`: the bootstrap commit and build thread, each milestone with its features, PR and cost, and each feature's status, tier and commit.
 - `scio report --thread ID` writes one thread's report (a task, a build or a bootstrap) to `--out` (default `.scio/reports`): tokens and cost by role, escalations, the timeline and tool signals.
   - It reads the checkpoint DB of the current directory (`SCIO_CHECKPOINT_DSN`, default `sqlite:///.scio/checkpoints.sqlite`). Run it from the root the thread ran in, or point `SCIO_CHECKPOINT_DSN` at that root's DB.
+
+## 5. The events file and the workflow numbers
+
+Use these to measure a build's workflow: how often verify fails, how long a build waits for you at each kind of stop, how often batched features conflict, and how long a thread waits between model calls (issue #191). `scio build` and `scio new` record the events, and `scripts/metrics.py` turns them into numbers.
+
+### The events file
+
+The file is `.scio/events.jsonl` in the directory SCIO ran in, beside the checkpoint DB and `.scio/ledger/`. It holds one JSON object per line, and each line has `at` (UTC), `kind` and `thread`:
+
+| `kind` | Written by | Fields |
+|---|---|---|
+| `verify` | the verify node of each feature run (task mode writes none) | `feature_ids`, `ok`, `failure_kind`, `seconds`, `suite_runs` (its `run_tests` calls), `iteration` |
+| `stop` | `scio build` and `scio new`, when they return paused | `stop_kind`, `node`, `feature` (set only at a feature's decision), `reason` (the first 300 characters of the question) |
+| `resume` | `scio build` and `scio new`, when they resume a paused thread | `decision` (its first 120 characters; null for a rerun without `--decision`) |
+| `batch_merge` | the merge of a batched feature onto the milestone branch (ADR 0018) | `milestone`, `feature`, `attempt`, `ok`, `conflict_files` (empty when it merged), `how` |
+
+The stop kinds:
+- for `scio build`: `feature_decision`, `questions_wait`, `gate_decision`, `merge_wait`, `release_decision`, `release_merge_wait`;
+- for `scio new`: `answers`, `approval`, `publish`.
+
+How the events are written:
+- Stops and resumes are written by the command, never inside the node that asks. On resume, LangGraph runs a node's code before `interrupt()` again, so an event written in the node would be written twice.
+- A rerun of `scio build` without `--decision` on a waiting thread also writes a `resume`. At `questions_wait` the rerun reads the answers and goes on. At any other stop it asks again and writes a new `stop`.
+- The file is append-only and not tracked. In the layout `scio.sh` runs, the workspace's `.scio` sits beside the product, outside the product's repository.
+- If a write fails, SCIO logs it once and the build goes on. A reader skips a torn last line.
+
+Each cost-ledger line also carries `started_at`: its call's end (`at`) minus its `latency_ms`. Lines written before this change have none.
+
+### The numbers
+
+```sh
+uv run python scripts/metrics.py --product-root ../budgettracker-run
+```
+
+With `--product-root`, the `graphcalc` line, and the `graphcalc` object of `--json`, add:
+
+- **verify failed:** the verify events in the window that were not ok, over all of them, with the failure kinds.
+- **handoff:** the median and p90 seconds between the end of one model call and the start of the next in the same thread, from the cost ledgers. Lines without `started_at` are skipped and counted. Two caveats:
+  - on the claude_code backend, `latency_ms` is the session's API time only, so `started_at` falls late in the session;
+  - a gap across a human stop or a feature's run counts too, so the p90 reads high.
+- **stopped:** the hours at each kind of stop. Each stop runs to its thread's next resume, or to now while there is none (`now:` names those kinds). A stop asked again before a resume counts as the same stop.
+- **batch conflicts:** the batch merges with conflicting files, over all batch merges.
+
+A workspace with no events file reads "not recorded: events", never zero.
 
 ## See also
 

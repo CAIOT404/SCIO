@@ -30,6 +30,7 @@ from scio.graph.effects import run_effect
 from scio.graph.nodes.common import git_out
 from scio.graph.nodes.prepare import exclude_path
 from scio.graph.run_context import RunContext
+from scio.product.events import append_event, cut, run_events_path
 from scio.state.models import MilestonePlan
 
 UNION_FILES = ("CHANGELOG.md", "NOTES.md")
@@ -203,9 +204,26 @@ def merge_feature(
     already in the milestone branch is not merged again (``apply`` checks for itself; the
     probe is read only after a crash inside the effect, I-164). A fast-forward is the tree the
     feature's own verify passed; any other merge runs the suite on the merged tree. A conflict
-    or a red suite is undone. Returns ``{"ok", "sha", "how"}``; ``how`` is for the ledger."""
+    or a red suite is undone. Returns ``{"ok", "sha", "how"}``; ``how`` is for the ledger.
+
+    Each merge it makes writes one ``batch_merge`` event (issue #191) from inside ``apply``: a
+    replayed effect record or a probe that finds the head merged already writes none again."""
     sb, tc = ctx.sandbox, ctx.toolchain
     marker = f"[scio:feature-merge:{plan.id}:{feature_id}:a{attempt}]"
+
+    def merged_event(result: dict[str, Any], conflicts: list[str]) -> dict[str, Any]:
+        append_event(
+            run_events_path(ctx),
+            "batch_merge",
+            ctx.thread_id,
+            milestone=plan.id,
+            feature=feature_id,
+            attempt=attempt,
+            ok=result["ok"],
+            conflict_files=conflicts,
+            how=cut(result["how"], 200),
+        )
+        return result
 
     def apply() -> dict[str, Any]:
         if (merged := probe()) is not None:
@@ -222,20 +240,30 @@ def merge_feature(
             sb.exec(["git", "merge", "--abort"], timeout_s=60)
             _run(ctx, "reset", "-q", "--hard", before)
             files = ", ".join(conflicts.splitlines()) or r.output.strip()[:200]
-            return {"ok": False, "sha": before, "how": f"conflict in {files}"}
+            return merged_event(
+                {"ok": False, "sha": before, "how": f"conflict in {files}"},
+                conflicts.splitlines(),
+            )
         after = git_out(sb, "rev-parse", "HEAD")
         if after == head:  # a fast-forward: the very tree the feature's verify passed
-            return {"ok": True, "sha": after, "how": f"fast-forwarded to {after[:12]}"}
+            return merged_event(
+                {"ok": True, "sha": after, "how": f"fast-forwarded to {after[:12]}"}, []
+            )
         tests = sb.exec(tc.test_argv(filter=None, path=None), timeout_s=sb.limits.timeout_s)
         outcome = tc.test_outcome(tests.exit_code, tests.stdout)
         if outcome != "passed":
             _run(ctx, "reset", "-q", "--hard", before)
-            return {
-                "ok": False,
-                "sha": before,
-                "how": f"merged cleanly, but the suite on the merged tree is {outcome}",
-            }
-        return {"ok": True, "sha": after, "how": f"merged at {after[:12]}; suite passed"}
+            return merged_event(
+                {
+                    "ok": False,
+                    "sha": before,
+                    "how": f"merged cleanly, but the suite on the merged tree is {outcome}",
+                },
+                [],
+            )
+        return merged_event(
+            {"ok": True, "sha": after, "how": f"merged at {after[:12]}; suite passed"}, []
+        )
 
     def probe() -> dict[str, Any] | None:
         r = sb.exec(["git", "merge-base", "--is-ancestor", head, plan.branch], timeout_s=30)

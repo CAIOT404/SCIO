@@ -3,6 +3,7 @@ exit reasons, and (T1/T2) the triage decision the next edge reads."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -11,7 +12,7 @@ from scio.graph.nodes.common import changed_since_head, diff_stat, fact
 from scio.graph.run_context import RunContext
 from scio.loop.escalation import decide, exit_for, review_decision
 from scio.loop.exits import check_exit
-from scio.state.models import ExitReason, FeatureStatus, Role, SCIOState
+from scio.state.models import ExitReason, FeatureStatus, ProgressLedger, Role, SCIOState
 from scio.state.signatures import advance
 from scio.toolchain import Toolchain, python_toolchain
 
@@ -97,9 +98,12 @@ def _unverified_skip(out: str) -> bool:
     return out.startswith("all tests passed") and f"\n{SKIPS_NOTE}:" in out
 
 
-def _run(ctx: RunContext, flt: str | None) -> tuple[str, bool]:
+def _run(ctx: RunContext, flt: str | None, runs: list[int] | None = None) -> tuple[str, bool]:
     """The whole suite (the regression check): nothing may fail; skips are not failures, and
-    a skip it names fails no feature (issue #169: integration and the gate report them)."""
+    a skip it names fails no feature (issue #169: integration and the gate report them).
+    ``runs`` counts the ``run_tests`` calls (the verify event's ``suite_runs``, issue #191)."""
+    if runs is not None:
+        runs.append(1)
     try:
         out = run_tests(ctx.sandbox, RunTestsInput(filter=flt), toolchain=ctx.toolchain)
     except ToolError as exc:
@@ -107,14 +111,19 @@ def _run(ctx: RunContext, flt: str | None) -> tuple[str, bool]:
     return out, out.startswith(("all tests passed", SKIPPED_ONLY))
 
 
-def _run_selectors(ctx: RunContext, test_filter: str) -> tuple[str, bool]:
+def _run_selectors(
+    ctx: RunContext, test_filter: str, runs: list[int] | None = None
+) -> tuple[str, bool]:
     """Run every selector in a feature's ``test_filter``; all must pass and collect tests, and
     none may skip outside the acceptance directory (issue #169): a skipped feature test
-    verified nothing. The result keeps the skip line, so the feature's output names it."""
+    verified nothing. The result keeps the skip line, so the feature's output names it.
+    ``runs`` counts the ``run_tests`` calls, one per selector (issue #191)."""
     chunks: list[str] = []
     ok_all = True
     for sel in split_selectors(test_filter):
         inp = selector_input(ctx.sandbox.root, sel, ctx.toolchain)
+        if runs is not None:
+            runs.append(1)
         try:
             out = run_tests(ctx.sandbox, inp, toolchain=ctx.toolchain)
             ok = out.startswith("all tests passed")
@@ -135,11 +144,38 @@ def _run_selectors(ctx: RunContext, test_filter: str) -> tuple[str, bool]:
     return "\n\n".join(chunks), ok_all
 
 
+def _record(
+    ctx: RunContext,
+    feature_ids: list[str],
+    ok: bool,
+    progress: ProgressLedger,
+    seconds: float,
+    suite_runs: int,
+) -> None:
+    """A product feature run's ``verify`` event (issue #191), one per run of the node; task
+    mode records none. Imported here: ``scio.product`` imports the graph at its top."""
+    from scio.product.events import append_event, feature_events_path
+
+    append_event(
+        feature_events_path(ctx),
+        "verify",
+        ctx.thread_id,
+        feature_ids=feature_ids,
+        ok=ok,
+        failure_kind=progress.last_failure_kind,
+        seconds=round(seconds, 3),
+        suite_runs=suite_runs,
+        iteration=progress.iterations,
+    )
+
+
 def verify(ctx: RunContext) -> Node:
     """Ground truth, in order: changes exist; feature tests exist and pass; suite passes; lint;
     in a product feature run, the profile's verify-time quality checks (M11)."""
 
     def node(state: SCIOState) -> dict[str, Any]:
+        started = time.monotonic()
+        runs: list[int] = []  # one item per run_tests call: the event's suite_runs (#191)
         outputs: list[str] = []
         tests_ok = True
         no_changes = False
@@ -170,12 +206,12 @@ def verify(ctx: RunContext) -> Node:
         in_scope = [f for f in features if f.id in scope_ids]
         per_filter_ok: dict[str | None, bool] = {}
         for flt in sorted({f.test_filter for f in in_scope if f.test_filter}):
-            out, ok = _run_selectors(ctx, flt)
+            out, ok = _run_selectors(ctx, flt, runs)
             unproven = "matched nothing" in out or SKIPPED_ONLY in out or SKIPS_NOTE in out
             if not ok and fallback and fallback != flt and unproven:
                 # The plan guessed test names before the tests existed (I-037). The tests the
                 # worker actually reports are the ground truth; adopt them if they pass.
-                out2, ok2 = _run_selectors(ctx, fallback)
+                out2, ok2 = _run_selectors(ctx, fallback, runs)
                 out += f"\n\n[plan filter matched nothing; trying worker-reported tests]\n{out2}"
                 if ok2:
                     ok = True
@@ -198,7 +234,7 @@ def verify(ctx: RunContext) -> Node:
             )
 
         # 2. Whole suite (regressions) and 3. lint.
-        out, ok = _run(ctx, None)
+        out, ok = _run(ctx, None, runs)
         tests_ok &= ok
         outputs.append(f"[run_tests all]\n{out}")
         lint_out = lint(ctx)
@@ -291,6 +327,7 @@ def verify(ctx: RunContext) -> Node:
             ),
             source=Role.TESTER,
         )
+        _record(ctx, sorted(scope_ids), all_ok, progress, time.monotonic() - started, len(runs))
         return {
             "feature_list": features,
             "progress": progress,

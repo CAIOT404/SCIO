@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,12 @@ class ModelPricing(BaseModel):
 
 class CostEntry(BaseModel):
     at: datetime
+    """When the call ended: the moment it was recorded."""
+    started_at: datetime | None = None
+    """When the call started: ``at`` minus ``latency_ms`` (issue #191), so the gap between
+    one call's end and the next one's start (the handoff) can be read. None on a line
+    written before the field existed. On the claude_code backend ``latency_ms`` is the
+    session's API time (``duration_api_ms``), not its wall time, so this falls late there."""
     role: str
     model: str
     provider: str
@@ -96,8 +102,10 @@ class CostLedger:
         attempts: int = 1,
         tags: dict[str, str] | None = None,
     ) -> CostEntry:
+        at = datetime.now(UTC)
         entry = CostEntry(
-            at=datetime.now(UTC),
+            at=at,
+            started_at=at - timedelta(milliseconds=max(latency_ms, 0)),
             role=role,
             model=model,
             provider=provider,

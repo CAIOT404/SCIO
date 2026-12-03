@@ -27,7 +27,11 @@ Over the last ``--days`` (7), it reads:
   failed with no human stop (a crash, ``max_iters``, ``budget``) counted apart; the share of
   the features passed that built in a batch and the batch merges undone (#157); and the time
   stalled waiting on the owner, from the recovery supervisor's run records
-  (``%LOCALAPPDATA%/SCIO/recovery/state.sqlite``, opened ``mode=ro``).
+  (``%LOCALAPPDATA%/SCIO/recovery/state.sqlite``, opened ``mode=ro``). From the workspace's
+  events file (``.scio/events.jsonl``, ``scio/product/events.py``, issue #191): the verify
+  failure rate, the stopped hours per stop kind and the batch conflict rate; from its cost
+  ledgers (``.scio/ledger``), the handoff latency within a thread. A workspace with no events
+  file, or no ledgers, says "not recorded" for those numbers.
 
 Medians are the middle value (the mean of the two middle ones for an even count); p90 is the
 nearest rank, the smallest value at or above 90 % of them. Each number carries its ``source``:
@@ -128,7 +132,29 @@ GRAPHCALC_SOURCES = {
         "ended at a human stop (recovery.classify), from its ended_at to the next run's "
         "started_at, or to now"
     ),
+    "verify_failure_rate": (
+        "the verify events in .scio/events.jsonl dated in the window (one per verify of a "
+        "feature run): those not ok over all"
+    ),
+    "handoff_seconds": (
+        "the cost ledgers (.scio/ledger/<thread>.jsonl): within one thread, a line's "
+        "started_at minus the line before it's at, dated by that started_at; an overlap is 0; "
+        "a line written before started_at existed is skipped and counted. On claude_code a "
+        "line's latency_ms is API time only, so its started_at falls late in the session; a gap "
+        "across a human stop or a feature's run counts too, so p90 reads high"
+    ),
+    "stopped_hours_by_kind": (
+        "the stop and resume events: each stop to its thread's next resume (a stop while one "
+        "is open is the same stop asked again; a resume with none open is ignored), or to now "
+        "(stopped now); the part in the window, by stop kind"
+    ),
+    "batch_conflict_rate": (
+        "the batch_merge events dated in the window: the merges with conflicting files over "
+        "all merges of a batched feature"
+    ),
 }
+LEDGERS_REL = Path(".scio") / "ledger"
+"""A workspace's cost ledgers, one ``<thread>.jsonl`` per thread (``RunContext.create``)."""
 
 
 # Loading the session tools beside this file.
@@ -569,6 +595,116 @@ def read_stalls(product_root: Path, window: Window) -> dict[str, Any]:
     }
 
 
+def read_product_events(product_root: Path) -> list[dict[str, Any]] | str:
+    """The workspace's events (``scio.product.events``), or why there are none: a workspace
+    that ran no SCIO with issue #191 has no file, which is "not recorded", never zero."""
+    from scio.product.events import events_path, read_events
+
+    path = events_path(product_root / ".scio")
+    if not path.is_file():
+        return f"events not recorded (no {path.as_posix()})"
+    return read_events(path)
+
+
+def read_ledgers(product_root: Path) -> dict[str, list[dict[str, Any]]] | str:
+    """Each thread's cost-ledger lines, in the order they were written, by thread; or why
+    there are none. Read as plain JSON lines (a torn last line is left out), never validated:
+    a reader of numbers must not fail on one odd line."""
+    from scio.product.events import read_events
+
+    path = product_root / LEDGERS_REL
+    if not path.is_dir():
+        return f"ledgers not recorded (no {path.as_posix()})"
+    return {p.stem: read_events(p) for p in sorted(path.glob("*.jsonl"))}
+
+
+def _dated(events: list[dict[str, Any]], kind: str, window: Window) -> list[dict[str, Any]]:
+    return [e for e in events if e.get("kind") == kind and window.holds(parse_time(e.get("at")))]
+
+
+def stop_numbers(events: list[dict[str, Any]], window: Window) -> dict[str, Any]:
+    """Stopped hours per stop kind: each ``stop`` to the next ``resume`` of its thread, or to
+    the window's end while none came (stopped now). A stop on a thread that has one open is
+    the same stop asked again (a rerun without a decision asks again); a resume with none
+    open (a thread paused before the events file, a crashed run resumed) is ignored. Only the
+    part of each stop inside the window counts."""
+    timed: list[tuple[datetime, dict[str, Any]]] = []
+    for e in events:
+        at = parse_time(e.get("at"))
+        if at is not None and at <= window.until and e.get("kind") in ("stop", "resume"):
+            timed.append((at, e))
+    timed.sort(key=lambda pair: pair[0])
+    hours: Counter[str] = Counter()
+    stops: Counter[str] = Counter()
+    now: set[str] = set()
+    open_stops: dict[str, tuple[str, datetime]] = {}
+
+    def count(kind: str, start: datetime, end: datetime) -> bool:
+        part = window.overlap_hours(start, end)
+        if part > 0:
+            hours[kind] += part
+            stops[kind] += 1
+        return part > 0
+
+    for at, e in timed:
+        thread = str(e.get("thread"))
+        if e.get("kind") == "stop":
+            open_stops.setdefault(thread, (str(e.get("stop_kind") or "?"), at))
+        elif thread in open_stops:
+            kind, start = open_stops.pop(thread)
+            count(kind, start, at)
+    for kind, start in open_stops.values():
+        if count(kind, start, window.until):
+            now.add(kind)
+    ranked = sorted(hours.items(), key=lambda kv: (-kv[1], kv[0]))
+    return {
+        "stopped_hours_by_kind": {k: round(v, 3) for k, v in ranked},
+        "stops_by_kind": _ranked(stops),
+        "stopped_now_kinds": sorted(now),
+    }
+
+
+def event_numbers(events: list[dict[str, Any]], window: Window) -> dict[str, Any]:
+    """The verify failure rate, the batch conflict rate and :func:`stop_numbers`, from the
+    workspace's events in the window (issue #191)."""
+    verifies = _dated(events, "verify", window)
+    failed = [e for e in verifies if e.get("ok") is not True]
+    seconds = [float(s) for e in verifies if isinstance(s := e.get("seconds"), int | float)]
+    merges = _dated(events, "batch_merge", window)
+    conflicts = [e for e in merges if e.get("conflict_files")]
+    return {
+        "verify_runs": len(verifies),
+        "verify_failed": len(failed),
+        "verify_failure_rate": share(len(failed), len(verifies)),
+        "verify_failed_by_kind": _ranked(Counter(str(e.get("failure_kind")) for e in failed)),
+        "verify_seconds": stats(seconds),
+        "batch_merges": len(merges),
+        "batch_conflicts": len(conflicts),
+        "batch_conflict_rate": share(len(conflicts), len(merges)),
+        **stop_numbers(events, window),
+    }
+
+
+def handoff_numbers(ledgers: dict[str, list[dict[str, Any]]], window: Window) -> dict[str, Any]:
+    """The handoff latency within one thread, in seconds: over consecutive cost-ledger lines
+    of a thread, the next line's ``started_at`` minus the previous line's ``at``, dated by that
+    ``started_at``. A line in the window without ``started_at`` (written before issue #191)
+    is skipped and counted."""
+    gaps: list[float] = []
+    without = 0
+    for lines in ledgers.values():
+        for i, line in enumerate(lines):
+            start = parse_time(line.get("started_at"))
+            if start is None:
+                if window.holds(parse_time(line.get("at"))):
+                    without += 1
+                continue
+            end = parse_time(lines[i - 1].get("at")) if i else None
+            if end is not None and window.holds(start):
+                gaps.append(max(0.0, (start - end).total_seconds()))
+    return {"handoff_seconds": stats(gaps), "ledger_lines_without_start": without}
+
+
 def graphcalc_numbers(product_root: Path, window: Window) -> dict[str, Any]:
     out: dict[str, Any] = {
         "product_root": str(product_root),
@@ -592,6 +728,25 @@ def graphcalc_numbers(product_root: Path, window: Window) -> dict[str, Any]:
         out["errors"].append(stalls["error"])
     else:
         out.update(stalls)
+    out["not_recorded"] = []
+    try:
+        events = read_product_events(product_root)
+    except Exception as exc:
+        events = f"the events file could not be read ({type(exc).__name__}: {exc})"
+        out["errors"].append(events)
+    if isinstance(events, list):
+        out.update(event_numbers(events, window))
+    elif events.startswith("events not recorded"):
+        out["not_recorded"].append(events)
+    try:
+        ledgers = read_ledgers(product_root)
+    except Exception as exc:
+        ledgers = f"the cost ledgers could not be read ({type(exc).__name__}: {exc})"
+        out["errors"].append(ledgers)
+    if isinstance(ledgers, dict):
+        out.update(handoff_numbers(ledgers, window))
+    elif ledgers.startswith("ledgers not recorded"):
+        out["not_recorded"].append(ledgers)
     return out
 
 
@@ -633,6 +788,26 @@ def _spread(m: dict[str, Any] | None, unit: str) -> str:
 
 def _top(counts: dict[str, int] | None) -> str:
     return ", ".join(f"{k} {v}" for k, v in (counts or {}).items())
+
+
+def _event_parts(gc: dict[str, Any]) -> list[str]:
+    """The graphcalc line's parts from the events file and the ledgers (issue #191). A cached
+    file written before them has none of their keys and prints none."""
+    parts: list[str] = []
+    if "verify_runs" in gc:
+        parts.append(f"verify failed {_pct(gc.get('verify_failed', 0), gc['verify_runs'])}")
+    if "handoff_seconds" in gc:
+        parts.append(f"handoff {_spread(gc['handoff_seconds'], 's')}")
+    if "stopped_hours_by_kind" in gc:
+        hours = gc["stopped_hours_by_kind"] or {}
+        text = ", ".join(f"{k} {v:.1f} h" for k, v in hours.items()) or "0 h"
+        now = gc.get("stopped_now_kinds") or []
+        parts.append(f"stopped {text}" + (f" (now: {', '.join(now)})" if now else ""))
+    if "batch_merges" in gc:
+        parts.append(f"batch conflicts {_pct(gc.get('batch_conflicts', 0), gc['batch_merges'])}")
+    if gc.get("not_recorded"):
+        parts.append("not recorded: " + ", ".join(str(n).split()[0] for n in gc["not_recorded"]))
+    return parts
 
 
 def summary_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
@@ -694,6 +869,7 @@ def summary_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
         if "stall_hours" in gc:
             stall = f"stalled {gc['stall_hours']:.1f} h"
             parts.append(stall + (", stalled now" if gc.get("stalled_now") else ""))
+        parts += _event_parts(gc)
         parts += [f"unavailable: {e}" for e in gc.get("errors") or []]
         rows.append(("graphcalc", "; ".join(parts)))
     return rows
