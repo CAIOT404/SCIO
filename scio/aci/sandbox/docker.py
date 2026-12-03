@@ -25,6 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from scio.aci.sandbox.base import ExecResult, Limits, SandboxError, resolve_under
+from scio.proctree import run_tree
 
 CONTAINER_ROOT = "/work"
 PROXY_PORT = 8888
@@ -35,16 +36,12 @@ Runner = Callable[[list[str], int | None], ExecResult]
 
 
 def subprocess_runner(argv: list[str], timeout_s: int | None) -> ExecResult:
+    """Run a docker CLI command on the host. It goes through ``run_tree``, whose timeout
+    counts only the time the machine was awake (I-252): a host sleep during a long
+    ``docker exec`` never trips the host-side backstop."""
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
+        proc = run_tree(argv, timeout_s=float("inf") if timeout_s is None else float(timeout_s))
     except subprocess.TimeoutExpired as exc:
         out = (
             exc.stdout

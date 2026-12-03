@@ -7,6 +7,11 @@ hang. :func:`run_tree` keeps ``subprocess.run``'s contract (a ``CompletedProcess
 ``subprocess.TimeoutExpired`` with the output read so far, or ``OSError`` when the program
 cannot start) and changes only what happens at the timeout: the tree is killed, and the
 drain after the kill is bounded.
+
+The timeout counts only the time the machine was awake (I-252, issue #187). The wait runs in
+slices of ``SLICE_S``; a slice whose clock reading jumped more than ``SLEEP_GAP_S`` past its
+length spanned a machine sleep, and counts as its length alone. Before this, a call in flight
+when the machine slept for 355 hours timed out the moment it woke.
 """
 
 from __future__ import annotations
@@ -16,11 +21,19 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 KILL_WAIT_S = 30.0
 """How long the tree kill, and the drain after it, may take: a timeout never becomes a hang."""
+
+SLICE_S = 30.0
+"""The longest single wait inside a timeout: sleep is detected per slice."""
+
+SLEEP_GAP_S = 300.0
+"""A slice that took this much longer than asked spanned a machine sleep (as the recovery
+supervisor's ``SLEEP_GAP_S``, I-240): only its own length counts toward the timeout."""
 
 
 def kill_tree(proc: subprocess.Popen[str]) -> None:
@@ -42,6 +55,40 @@ def kill_tree(proc: subprocess.Popen[str]) -> None:
         proc.kill()  # the process itself, whatever the tree kill reached
 
 
+def communicate_awake(
+    proc: subprocess.Popen[str],
+    input: str | None,
+    timeout_s: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    slice_s: float = SLICE_S,
+) -> tuple[str, str]:
+    """``proc.communicate(input, timeout=timeout_s)``, counting only awake time (I-252).
+
+    Waits in slices; ``communicate`` may be called again after its ``TimeoutExpired`` without
+    losing output, and the input is sent with the first call only. A slice whose clock moved
+    more than ``SLEEP_GAP_S`` past the wait it asked for spanned a machine sleep and counts as
+    that wait. Raises ``subprocess.TimeoutExpired`` (with the output read so far and
+    ``timeout_s`` as its timeout) once the awake time reaches ``timeout_s``."""
+    awake = 0.0
+    first = True
+    while True:
+        wait = max(min(slice_s, timeout_s - awake), 0.0)
+        before = clock()
+        try:
+            out, err = proc.communicate(input if first else None, timeout=wait)
+            return out, err
+        except subprocess.TimeoutExpired as exc:
+            first = False
+            took = clock() - before
+            # a sleep counts as the wait asked for; a coarse clock never stalls the count
+            awake += wait if took > wait + SLEEP_GAP_S else max(took, wait)
+            if awake >= timeout_s:
+                raise subprocess.TimeoutExpired(
+                    exc.cmd, timeout_s, output=exc.output, stderr=exc.stderr
+                ) from None
+
+
 def run_tree(
     argv: Sequence[str],
     *,
@@ -52,7 +99,8 @@ def run_tree(
     preexec_fn: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """``subprocess.run(argv, input=, capture_output=True, text=True, timeout=)`` in UTF-8
-    (undecodable bytes replaced), whose timeout kills the whole process tree."""
+    (undecodable bytes replaced), whose timeout kills the whole process tree and counts only
+    the time the machine was awake (:func:`communicate_awake`)."""
     proc = subprocess.Popen(
         list(argv),
         stdin=subprocess.PIPE if input is not None else None,
@@ -67,7 +115,7 @@ def run_tree(
         preexec_fn=preexec_fn,
     )
     try:
-        stdout, stderr = proc.communicate(input, timeout=timeout_s)
+        stdout, stderr = communicate_awake(proc, input, timeout_s)
     except subprocess.TimeoutExpired as exc:
         kill_tree(proc)
         out: str | bytes | None = exc.output
