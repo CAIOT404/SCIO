@@ -701,6 +701,16 @@ def test_integration_checks_are_ground_truth_on_the_milestone_branch(tmp_path: P
         text, ok = integration_checks(ctx)
         assert not ok and "[tests] failed" in text
         state = _state_for_gate(ctx, integration_ok=True, statuses=["passed", "passed"])
+        # I-253: `integrate` checks the milestone branch as committed, so an attempt's
+        # uncommitted file is dropped first and never decides the verdict either way
+        patch = integrate(ctx)(state)
+        assert patch["integration_ok"] is True and "exit_reason" not in patch
+        assert not (repo / "tests" / "test_broken.py").exists()
+        (repo / "tests" / "test_broken.py").write_text(
+            "def test_broken():\n    assert 1 == 2\n", encoding="utf-8", newline="\n"
+        )
+        _git(repo, "add", "tests/test_broken.py")
+        _git(repo, "commit", "-q", "-m", "test: a broken test on the milestone branch")
         patch = integrate(ctx)(state)
         assert patch["exit_reason"] == "integration_failed" and patch["integration_ok"] is False
     finally:
@@ -1428,6 +1438,129 @@ def test_a_new_thread_on_a_started_milestone_goes_on_where_the_last_one_stopped(
     ]
     assert not any("-r2-p1-" in t for t in responder.threads)  # P1 never ran again
     assert any("M1 ran before in this build" in e.text for e in s.ledger)
+
+
+def _leave_an_attempt_behind(repo: Path) -> str:
+    """The tree a halted attempt leaves since #119 (issue #188, I-253): on the attempt's own
+    branch, which holds a verified commit the milestone branch has not, with the attempt's
+    next edit of the same file uncommitted and a new file beside it. A plain checkout of the
+    milestone branch refuses to run over that edit. Returns the attempt's branch."""
+    branch = _git(repo, "branch", "--show-current")
+    assert branch.startswith("agent/"), branch
+    changelog = repo / "CHANGELOG.md"
+    text = changelog.read_text(encoding="utf-8")
+    changelog.write_text(text + "verified step\n", encoding="utf-8", newline="\n")
+    _git(repo, "commit", "-q", "-m", "feat: a verified step of the attempt", "--", "CHANGELOG.md")
+    text = changelog.read_text(encoding="utf-8")
+    changelog.write_text(text + "left over\n", encoding="utf-8", newline="\n")
+    (repo / "tests" / "test_left_over.py").write_text(
+        "def test_x():\n    pass\n", encoding="utf-8", newline="\n"
+    )
+    assert _git(repo, "diff", "milestone/1", "HEAD", "--", "CHANGELOG.md")
+    return branch
+
+
+def _nothing_left_over(repo: Path, ledger: list[Any]) -> None:
+    assert not (repo / "tests" / "test_left_over.py").exists()
+    on_milestone = _git(repo, "show", "milestone/1:CHANGELOG.md")
+    assert "left over" not in on_milestone and "verified step" not in on_milestone
+    assert any(
+        "left uncommitted" in e.text and "CHANGELOG.md" in e.text and "I-253" in e.text
+        for e in ledger
+    ), [e.text for e in ledger]
+
+
+def test_a_new_thread_starts_its_milestone_over_an_attempts_leftovers_on_its_own_branch(
+    tmp_path: Path,
+) -> None:
+    """Issue #188, I-253 (budgettracker M1): P4's attempt timed out and halted the build on its
+    own branch, past milestone/1 by a verified commit, with edits of the same files left
+    uncommitted. The next `scio build` (thread -r2) crashed in `plan_milestone`: `git checkout
+    -q milestone/1 failed: ... would be overwritten by checkout`. I-164 had assumed the
+    leftovers sat on a branch with the milestone's own base. Now the new thread drops them,
+    keeps its own uncommitted bookkeeping, and builds P2 again from milestone/1."""
+    responder = _OneFeatureIdles("-p2-")
+    harness = _bootstrap(tmp_path, responder)
+    ctx = _ctx(tmp_path, harness, build_thread_id(PRODUCT))
+    try:
+        out = run_build(ctx)
+        assert out.paused and out.interrupt and out.interrupt["feature"] == "P2"
+        out = resume_build(ctx, "stop")
+        assert not out.paused and out.state.exit_reason == "feature_failed"
+    finally:
+        ctx.close()
+    responder.idle_in = ""
+    repo = tmp_path / "product"
+    _leave_an_attempt_behind(repo)
+    again = _ctx(tmp_path, harness, f"{build_thread_id(PRODUCT)}-r2")
+    try:
+        out = run_build(again)
+        s = out.state
+        assert out.paused and s.phase == "merge_wait", s.ledger[-3:]
+    finally:
+        again.close()
+    assert [(r.feature_id, r.attempt, r.status) for r in s.feature_runs] == [
+        ("P1", 1, "passed"),
+        ("P2", 1, "failed"),
+        ("P2", 2, "passed"),
+    ]
+    _nothing_left_over(repo, s.ledger)
+
+
+def test_a_retry_starts_clean_over_the_last_attempts_leftovers_on_its_own_branch(
+    tmp_path: Path,
+) -> None:
+    """The I-253 sweep: the same thread's `retry` reached the next attempt's `clean_tree`,
+    which checked out the milestone branch before it reset, so the same leftovers refused it
+    too. Now the tree is reset where it is first, then switched."""
+    responder = _OneFeatureIdles("-p2-")
+    harness = _bootstrap(tmp_path, responder)
+    ctx = _ctx(tmp_path, harness, build_thread_id(PRODUCT))
+    repo = tmp_path / "product"
+    try:
+        out = run_build(ctx)
+        assert out.paused and out.interrupt and out.interrupt["feature"] == "P2"
+        _leave_an_attempt_behind(repo)
+        responder.idle_in = ""
+        out = resume_build(ctx, "retry")
+        s = out.state
+        assert out.paused and s.phase == "merge_wait", s.ledger[-3:]
+    finally:
+        ctx.close()
+    assert [(r.feature_id, r.attempt, r.status) for r in s.feature_runs] == [
+        ("P1", 1, "passed"),
+        ("P2", 1, "failed"),
+        ("P2", 2, "passed"),
+    ]
+    _nothing_left_over(repo, s.ledger)
+
+
+def test_integration_runs_on_the_milestone_branch_after_a_skip_leaves_an_attempt_behind(
+    tmp_path: Path,
+) -> None:
+    """The I-253 sweep: a `skip` of the milestone's last feature goes straight to `integrate`
+    with the tree still on the skipped attempt's branch. Its plain checkout of the milestone
+    branch refused the leftovers, or carried them into the integration checks. Now they are
+    dropped first, and the checks run on the milestone branch as it is."""
+    responder = _OneFeatureIdles("-p2-")
+    harness = _bootstrap(tmp_path, responder)
+    ctx = _ctx(tmp_path, harness, build_thread_id(PRODUCT))
+    repo = tmp_path / "product"
+    try:
+        out = run_build(ctx)
+        assert out.paused and out.interrupt and out.interrupt["feature"] == "P2"
+        _leave_an_attempt_behind(repo)
+        out = resume_build(ctx, "skip")
+        s = out.state
+        assert s.integration_ok is True, s.ledger[-3:]
+    finally:
+        ctx.close()
+    assert [(r.feature_id, r.attempt, r.status) for r in s.feature_runs] == [
+        ("P1", 1, "passed"),
+        ("P2", 1, "skipped"),
+    ]
+    assert _git(repo, "branch", "--show-current") != "agent/2"
+    _nothing_left_over(repo, s.ledger)
 
 
 class _RetitlingPlanner(ScriptedResponder):

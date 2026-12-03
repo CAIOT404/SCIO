@@ -381,6 +381,71 @@ def carrying_product_md[T](ctx: RunContext, fn: Callable[[], T]) -> T:
             sb.write_text(path, text)
 
 
+def switch_clean(ctx: RunContext, branch: str, *, bookkeeping: bool = False) -> list[str]:
+    """Put the product tree on ``branch`` with nothing an earlier attempt left over, whatever
+    branch the tree is on (I-067, I-253). Returns the paths dropped, for the ledger.
+
+    A halted, failed, skipped or parked attempt leaves its edits uncommitted on its own branch,
+    and since #119 that branch also holds the attempt's verified commits, which ``branch`` has
+    not. A checkout refuses to run over an uncommitted edit of a file the two branches hold in
+    different versions: a new build thread crashed in ``plan_milestone`` on budgettracker's M1
+    (issue #188). So the tree is reset and cleaned where it is first, then switched; an
+    ignored file (the product environment among them) stays.
+
+    What SCIO or the owner wrote and has not committed yet is carried across: a hand edit of
+    ``PRODUCT.md`` always (I-109). With ``bookkeeping`` (a milestone's start, where the caller
+    commits them) also ``load``'s ``progress.json`` sync and the install phase's dependency
+    files (I-164, I-085). A dependency file is carried only where both branches hold the same
+    version of it, as a checkout carries it, so an attempt's own commit never rides along."""
+    sb = ctx.sandbox
+    status = git_out(sb, "status", "--porcelain", "--untracked-files=all")
+    # `git_out` strips the output, and with it the first line's leading status column
+    changed = [
+        ln.split(maxsplit=1)[1].split(" -> ")[-1].strip('"')
+        for ln in status.splitlines()
+        if ln.strip()
+    ]
+
+    def carried(rel: str) -> bool:
+        if rel == PRODUCT_MD:
+            return True
+        if not bookkeeping:
+            return False
+        if rel == PROGRESS_PATH:
+            return True
+        return (
+            Path(rel).name in ctx.toolchain.dependency_files
+            and sb.exec(["git", "diff", "--quiet", "HEAD", branch, "--", rel], timeout_s=30).ok
+        )
+
+    held = {
+        rel: sb.read_text(f"{sb.root}/{rel}")
+        for rel in changed
+        if carried(rel) and sb.exists(f"{sb.root}/{rel}")
+    }
+    try:
+        _git(ctx, "reset", "-q", "--hard")
+        _git(ctx, "clean", "-fdq")
+        _git(ctx, "checkout", "-q", branch)
+    finally:  # a failed switch must not lose a hand edit either (guardrail 12)
+        for rel, text in held.items():
+            sb.write_text(f"{sb.root}/{rel}", text)
+    return [rel for rel in changed if rel not in held]
+
+
+def dropped_facts(dropped: list[str], where: str) -> list[LedgerEntry]:
+    """The ledger line for what :func:`switch_clean` dropped; none when nothing was."""
+    if not dropped:
+        return []
+    more = f" and {len(dropped) - 8} more" if len(dropped) > 8 else ""
+    return [
+        fact(
+            f"{where}: dropped what an earlier attempt left uncommitted: "
+            f"{', '.join(dropped[:8])}{more} (I-067, I-253)"
+        )
+    ]
+
+
 def feature_context(ctx: RunContext, thread_id: str, tier: str) -> RunContext:
     """The task graph's context for one feature run: the same sandbox (the product
     repository), effect log and prompts; its own thread, tier-pinned budget, cost ledger and
@@ -913,21 +978,16 @@ def _ask_offline(ctx: RunContext, plan: MilestonePlan, q: questions.Question, bo
     """Append the question to the feature's issue file (the offline issue) and commit it on
     the milestone branch as bookkeeping, once per question. The tree is the
     milestone branch, clean, first: after a serial attempt it is the attempt's own branch
-    with its leftovers, which the next attempt's reset removes anyway (I-067); a hand edit
-    of PRODUCT.md is carried (I-109). Returns the commit."""
+    with its leftovers, which the next attempt's reset removes anyway (I-067, I-253); a hand
+    edit of PRODUCT.md is carried (I-109). Returns the commit."""
     sb = ctx.sandbox
     rel = f"{ISSUES_DIR}/{q.feature}.md"
     marker = f"[scio:question:{q.question_id}]"
 
-    def clean_tree() -> None:
-        _git(ctx, "checkout", "-q", plan.branch)
-        _git(ctx, "reset", "-q", "--hard")
-        _git(ctx, "clean", "-fdq")
-
     def apply() -> str:
         if (found := find_commit(sb, marker)) is not None:
             return found
-        carrying_product_md(ctx, clean_tree)
+        switch_clean(ctx, plan.branch)
         path = f"{sb.root}/{rel}"
         text = sb.read_text(path) if sb.exists(path) else ""
         if questions.marker(q) not in text:
@@ -1460,8 +1520,10 @@ def _start_milestone(
     )
     entries.append(fact(f"branch {plan.branch} at {sha[:12]}"))
     # The install phase's manifest and lockfile changes are committed on the new branch
-    # before any feature's reset can delete them (I-085).
-    _git(ctx, "checkout", "-q", plan.branch)
+    # before any feature's reset can delete them (I-085). A halted attempt's leftovers on its
+    # own branch refused a plain checkout here (I-253): they are dropped, and what this
+    # thread wrote and commits below (the progress sync, the install's files) is carried.
+    entries += dropped_facts(switch_clean(ctx, plan.branch, bookkeeping=True), plan.id)
     try:
         product_env(ctx, spec)
     except RuntimeError as exc:
@@ -1671,16 +1733,12 @@ def feature(ctx: RunContext, saver: BaseCheckpointSaver | None) -> Node:
 
                 # A fresh attempt starts from the milestone branch with a clean tree: a
                 # previous attempt that never passed verify leaves its edits uncommitted,
-                # and git carries them across a checkout into the next feature's run (I-067).
+                # and git carries them across a checkout into the next feature's run (I-067),
+                # or refuses the checkout over its own branch's commits (I-253).
                 # A hand edit of PRODUCT.md made while the build waited survives the reset
                 # and is committed on the milestone branch as bookkeeping, before the worker
                 # can sweep it into a feature commit (I-109).
-                def clean_tree() -> None:
-                    _git(ctx, "checkout", "-q", plan.branch)
-                    _git(ctx, "reset", "-q", "--hard")
-                    _git(ctx, "clean", "-fdq")
-
-                carrying_product_md(ctx, clean_tree)
+                entries += dropped_facts(switch_clean(ctx, plan.branch), feat.id)
                 edit = commit_product_md_edit(ctx, plan, f"feature-{feat.id}-a{attempt}")
                 if edit:
                     entries.append(fact(f"hand edit of PRODUCT.md committed at {edit[:12]}"))
@@ -1920,14 +1978,11 @@ def _run_batch(
     removed only once the node returns."""
     prepare_shared_git(ctx)
     misplaced = drop_misplaced_worktrees(ctx)  # `git clean -fd` keeps a nested worktree
-
-    def clean_tree() -> None:  # the product tree: the milestone branch, nothing left over
-        _git(ctx, "checkout", "-q", plan.branch)
-        _git(ctx, "reset", "-q", "--hard")
-        _git(ctx, "clean", "-fdq")
-
-    carrying_product_md(ctx, clean_tree)  # a hand edit survives and is committed (I-109)
+    # the product tree: the milestone branch, nothing left over (I-253); a hand edit of
+    # PRODUCT.md survives and is committed (I-109)
+    dropped = switch_clean(ctx, plan.branch)
     entries: list[Any] = [fact(line) for line in misplaced]
+    entries += dropped_facts(dropped, "batch")
     edit = commit_product_md_edit(ctx, plan, f"batch-{'-'.join(f.id for f in batch)}")
     if edit:
         entries.append(fact(f"hand edit of PRODUCT.md committed at {edit[:12]}"))
@@ -2394,15 +2449,18 @@ def integrate(ctx: RunContext) -> Node:
     def node(state: ProductBuildState) -> dict[str, Any]:
         plan = state.milestone
         assert plan is not None and state.spec is not None
-        _git(ctx, "checkout", "-q", plan.branch)
+        # A skip of the milestone's last feature comes here on the skipped attempt's branch,
+        # with its leftovers: they refused a plain checkout, or rode into the checks (I-253).
+        dropped = switch_clean(ctx, plan.branch)
         product_env(ctx, state.spec)
         commit_install(ctx, plan, "integrate")  # a resumed install that wrote again (I-085)
         text, ok = integration_checks(ctx, state.spec)
         entries = [
+            *dropped_facts(dropped, "integrate"),
             fact(
                 f"integration checks on {plan.branch}: {'green' if ok else 'FAILED'}",
                 source=Role.TESTER,
-            )
+            ),
         ]
         if not ok:
             return {
