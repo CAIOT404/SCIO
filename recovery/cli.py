@@ -13,6 +13,7 @@ belongs to no session, and ``wait`` only reads, so it is safe to kill.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import os
 import re
@@ -606,7 +607,20 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
 }
 
 
+def utf8_output() -> None:
+    """Write stdout and stderr as UTF-8, with unencodable characters replaced, never in the
+    console's code page (I-254). Piped on Windows, Python writes cp1252, and a repair
+    session's own words (an arrow, say) ended ``watch --follow`` with UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            # a stream that cannot change keeps its encoding
+            with contextlib.suppress(ValueError, OSError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    utf8_output()
     args = build_parser().parse_args(argv)
     try:
         return _COMMANDS[args.command](args)
