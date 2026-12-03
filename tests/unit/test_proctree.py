@@ -17,8 +17,8 @@ SPAWNERS = {"run", "call", "check_call", "check_output"}
 ALLOWED = {
     "scio/proctree.py": "the tree kill's own taskkill, which starts no children",
     "scio/aci/sandbox/docker.py": (
-        "the docker CLI and host git probes: no child of theirs holds the pipes, and the "
-        "container's own `timeout` ends the work inside it"
+        "the short docker CLI and host git probes: no child of theirs holds the pipes; the "
+        "long `docker exec` runner goes through run_tree (I-252)"
     ),
 }
 
