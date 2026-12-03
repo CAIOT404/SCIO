@@ -62,6 +62,7 @@ from scio.loop.claude_code_worker import (
     resume_argv,
     session_name,
     worker_argv,
+    worker_effort,
     worker_system_prompt,
 )
 from scio.prompt.registry import PromptRegistry
@@ -97,12 +98,16 @@ def resolve_model(value: str, config: ModelsConfig) -> str:
     return role.model if role is not None else value
 
 
-def probe_argv(args: argparse.Namespace, system_path: Path | None, model: str) -> list[str]:
-    """The ``claude`` arguments for this probe, from the worker's own argv functions."""
+def probe_argv(
+    args: argparse.Namespace, system_path: Path | None, model: str, effort: str
+) -> list[str]:
+    """The ``claude`` arguments for this probe, from the worker's own argv functions;
+    ``effort`` is the worker's (:func:`worker_effort`, I-251)."""
     rules = allowed_tools_for(ROLE_TOOLS[args.tools], get_toolchain(args.stack))
     if args.resume:
         return resume_argv(
             model=model,
+            effort=effort,
             session_id=args.resume,
             allowed_tools=rules,
             max_turns=args.max_turns,
@@ -111,6 +116,7 @@ def probe_argv(args: argparse.Namespace, system_path: Path | None, model: str) -
     assert system_path is not None
     return worker_argv(
         model=model,
+        effort=effort,
         system_path=system_path,
         allowed_tools=rules,
         max_turns=args.max_turns,
@@ -157,7 +163,8 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     (tests)."""
     args = _parser().parse_args(argv)
     settings = Settings()
-    model = resolve_model(args.model, ModelsConfig.load(settings.models_path))
+    config = ModelsConfig.load(settings.models_path)
+    model = resolve_model(args.model, config)
     started = datetime.now(UTC)
     out = (
         Path(args.out)
@@ -176,7 +183,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
         )
         system_path = out / "system.md"
         system_path.write_text(system, encoding="utf-8", newline="\n")
-    claude_args = probe_argv(args, system_path, model)
+    claude_args = probe_argv(args, system_path, model, worker_effort(config))
     binary = args.binary or settings.claude_code_bin
     # worker_env's environment: subprocess_env (no API key, no CLAUDECODE), plus the product
     # interpreter first on PATH when one is given (I-114).

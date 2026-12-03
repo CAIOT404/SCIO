@@ -4,7 +4,8 @@
 Shape of a turn:
 
 1. ``claude -p`` in the sandbox root with the role's static system prompt (plus a note that
-   Claude Code's own tools replace SCIO's), the task projection on stdin, the role's allowed
+   Claude Code's own tools replace SCIO's), none of the owner's user settings and the
+   configured ``--effort`` (I-251), the task projection on stdin, the role's allowed
    tools, ``acceptEdits`` permissions with nobody to answer prompts, a turn cap in Claude
    Code's own unit (:func:`scio.loop.backends.claude_code_max_turns`; never SCIO's tool-call
    cap, I-153) and, only when the budget binds, a dollar cap from the remaining budget
@@ -43,9 +44,11 @@ from pydantic import BaseModel, ValidationError
 
 from scio.aci.sandbox.base import Sandbox
 from scio.aci.sandbox.local import with_interpreter_first
+from scio.harness.config import ModelsConfig
 from scio.harness.core import Harness
 from scio.harness.failures import FatalError
 from scio.harness.providers.claude_code import (
+    ISOLATED_SETTINGS,
     PROVIDER_NAME,
     SAFE_MODE,
     ClaudeRunResult,
@@ -127,6 +130,21 @@ def allowed_tools_for(tool_names: tuple[str, ...], toolchain: Toolchain) -> list
     return list(dict.fromkeys(rules))
 
 
+def worker_effort(config: ModelsConfig) -> str:
+    """The ``--effort`` of every worker call: ``worker_effort`` in the ``claude_code``
+    provider section of ``configs/models.yaml`` (I-251). Worker sessions no longer load the
+    owner's user settings, so their ``effortLevel`` no longer sets it; a config without the
+    key raises ``FatalError`` rather than leave the level to the CLI's default."""
+    provider = config.providers.get(PROVIDER_NAME)
+    effort = provider.worker_effort if provider is not None else None
+    if not effort:
+        raise FatalError(
+            f"configs/models.yaml sets no worker_effort for the {PROVIDER_NAME} provider: "
+            "every worker call passes --effort explicitly (I-251)"
+        )
+    return effort
+
+
 def session_name(role: str) -> str:
     """The ``--name`` of a worker session for ``role``."""
     return f"scio-{role}"
@@ -142,6 +160,7 @@ def worker_system_prompt(prompts: PromptRegistry, role: str, toolchain: Toolchai
 def _tool_turn_argv(
     *,
     model: str,
+    effort: str,
     session: list[str],
     allowed_tools: Sequence[str],
     max_turns: int,
@@ -152,11 +171,14 @@ def _tool_turn_argv(
     return [
         "-p",
         SAFE_MODE,  # never the machine's CLAUDE.md (I-171)
+        *ISOLATED_SETTINGS,  # never the owner's user settings (I-251)
         "--output-format",
         "stream-json",
         "--verbose",
         "--model",
         model,
+        "--effort",
+        effort,
         *session,
         "--allowedTools",
         ",".join(allowed_tools),
@@ -174,6 +196,7 @@ def _tool_turn_argv(
 def worker_argv(
     *,
     model: str,
+    effort: str,
     system_path: Path | str,
     allowed_tools: Sequence[str],
     max_turns: int,
@@ -184,13 +207,14 @@ def worker_argv(
     session: :meth:`ClaudeCodeWorker.run_typed` passes exactly these, and so does
     ``scripts/dev/claude_probe.py`` (issue #122, W-31).
 
-    ``allowed_tools`` are Claude Code permission rules (:func:`allowed_tools_for`).
-    ``budget_cap`` is the remaining budget in dollars when the budget binds, else None: a
-    budget that does not bind never caps or shortens a session (issue #115). ``name`` is the
-    session's ``--name`` (:func:`session_name`).
+    ``effort`` is :func:`worker_effort`'s (I-251). ``allowed_tools`` are Claude Code permission
+    rules (:func:`allowed_tools_for`). ``budget_cap`` is the remaining budget in dollars when
+    the budget binds, else None: a budget that does not bind never caps or shortens a session
+    (issue #115). ``name`` is the session's ``--name`` (:func:`session_name`).
     """
     return _tool_turn_argv(
         model=model,
+        effort=effort,
         session=["--system-prompt-file", str(system_path)],
         allowed_tools=allowed_tools,
         max_turns=max_turns,
@@ -202,6 +226,7 @@ def worker_argv(
 def resume_argv(
     *,
     model: str,
+    effort: str,
     session_id: str,
     allowed_tools: Sequence[str],
     max_turns: int,
@@ -214,6 +239,7 @@ def resume_argv(
     is sent again."""
     return _tool_turn_argv(
         model=model,
+        effort=effort,
         session=["--resume", session_id],
         allowed_tools=allowed_tools,
         max_turns=max_turns,
@@ -222,28 +248,34 @@ def resume_argv(
     )
 
 
-def summary_argv(*, model: str, session_id: str) -> list[str]:
+def summary_argv(*, model: str, effort: str, session_id: str) -> list[str]:
     """The ``claude`` arguments of the typed summary that closes a worker turn: a ``--resume``
     of ``session_id`` that keeps the session's tool list, so it reads the session's prompt
     cache (issue #185, I-250). Tool definitions are part of the cached prefix: ``--tools ""``
     removed them and ``--json-schema`` added a ``StructuredOutput`` tool, and either made the
     call write the whole context to the cache again. The schema travels in the prompt instead
-    (:func:`summary_ask`).
+    (:func:`summary_ask`). ``effort`` is the session's own (:func:`worker_effort`): the
+    summary keeps every request setting of the session that it can.
 
     No tool may edit: there is no ``--allowedTools`` and no ``acceptEdits``. The mode is
-    passed, never inherited: a ``-p --resume`` starts in the mode a new ``-p`` run would,
-    which is the settings' ``permissions.defaultMode``, and on the owner's machine that is
-    ``auto``, where the live probe's Write ran (I-250). ``dontAsk`` denies every call that
-    would prompt; reads inside the working directory and read-only commands still run."""
+    passed, never inherited: a ``-p --resume`` starts in the mode a new ``-p`` run would, which
+    is the loaded settings' ``permissions.defaultMode``. That was the owner's user settings'
+    ``auto``, where the live probe's Write ran (I-250); since I-251 no user settings load and a
+    new run starts in ``default`` (measured), but a product's project or local settings may
+    still set a mode. ``dontAsk`` denies every call that would prompt; reads inside the
+    working directory and read-only commands still run."""
     return [
         "-p",
         SAFE_MODE,  # never the machine's CLAUDE.md (I-171)
+        *ISOLATED_SETTINGS,  # never the owner's user settings (I-251)
         "--output-format",
         "json",
         "--resume",
         session_id,
         "--model",
         model,
+        "--effort",
+        effort,
         "--max-turns",
         str(SUMMARY_MAX_TURNS),
         "--permission-mode",
@@ -413,6 +445,7 @@ class ClaudeCodeWorker:
         tags: dict[str, str] | None = None,
     ) -> LoopResult:
         model = self.harness.config.role(self.role).model
+        effort = worker_effort(self.harness.config)
         system = worker_system_prompt(self.prompts, self.role, self.toolchain)
         # Built per turn, not in __init__: the install phase sets ``sandbox.python`` after the
         # worker exists (a resumed build, a lazy install_deps).
@@ -422,6 +455,7 @@ class ClaudeCodeWorker:
             system_path.write_text(system, encoding="utf-8", newline="\n")
             argv = worker_argv(
                 model=model,
+                effort=effort,
                 system_path=system_path,
                 allowed_tools=allowed_tools_for(self.tool_names, self.toolchain),
                 max_turns=self.max_turns,
@@ -432,7 +466,16 @@ class ClaudeCodeWorker:
                 argv, user_message, self.max_turns, model, tags, env
             )
         return self._close(
-            turn, stop, session_id, user_message, output_model, summary_prompt, model, tags, env
+            turn,
+            stop,
+            session_id,
+            user_message,
+            output_model,
+            summary_prompt,
+            model,
+            effort,
+            tags,
+            env,
         )
 
     def resume_typed[T: BaseModel](
@@ -452,9 +495,11 @@ class ClaudeCodeWorker:
         summary call, then made with no tools and ``--json-schema``), and counts
         ``--max-turns`` from zero."""
         model = self.harness.config.role(self.role).model
+        effort = worker_effort(self.harness.config)
         env = worker_env(self.sandbox)
         argv = resume_argv(
             model=model,
+            effort=effort,
             session_id=session_id,
             allowed_tools=allowed_tools_for(self.tool_names, self.toolchain),
             max_turns=max_turns,
@@ -462,7 +507,16 @@ class ClaudeCodeWorker:
         )
         turn, stop, sid = self._stream(argv, prompt, max_turns, model, tags, env)
         return self._close(
-            turn, stop, sid or session_id, prompt, output_model, summary_prompt, model, tags, env
+            turn,
+            stop,
+            sid or session_id,
+            prompt,
+            output_model,
+            summary_prompt,
+            model,
+            effort,
+            tags,
+            env,
         )
 
     def _budget_cap(self) -> float | None:
@@ -509,6 +563,7 @@ class ClaudeCodeWorker:
         output_model: type[T],
         summary_prompt: str,
         model: str,
+        effort: str,
         tags: dict[str, str] | None,
         env: Mapping[str, str],
     ) -> LoopResult:
@@ -517,7 +572,7 @@ class ClaudeCodeWorker:
         messages = [Message.user(stdin), *turn.messages]
         schema = wire_schema(output_model)
         output, summary_text, calls = self._summary(
-            session_id, schema, output_model, summary_prompt, model, tags, env
+            session_id, schema, output_model, summary_prompt, model, effort, tags, env
         )
         messages.append(Message.assistant(summary_text))
         return LoopResult(
@@ -536,11 +591,12 @@ class ClaudeCodeWorker:
         output_model: type[T],
         prompt: str,
         model: str,
+        effort: str,
         tags: dict[str, str] | None,
         env: Mapping[str, str],
     ) -> tuple[T, str, int]:
         last_error = ""
-        argv = summary_argv(model=model, session_id=session_id)
+        argv = summary_argv(model=model, effort=effort, session_id=session_id)
         for attempt in range(1, 3):
             self.calls.append(list(argv))
             res = self._run(

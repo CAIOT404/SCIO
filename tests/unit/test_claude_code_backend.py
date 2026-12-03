@@ -220,7 +220,14 @@ def test_provider_structured_call_is_one_restricted_turn_with_a_schema() -> None
     schema = {"type": "object", "properties": {"tier": {"type": "string"}}}
     resp = provider.structured(req, schema)
     argv, cwd, stdin = fake.calls[0]
-    assert argv[:4] == ["-p", "--safe-mode", "--output-format", "json"]  # I-171
+    assert argv[:6] == [
+        "-p",
+        "--safe-mode",  # I-171
+        "--setting-sources",  # I-251: no user settings
+        "project,local",
+        "--output-format",
+        "json",
+    ]
     assert (
         "--restricted" in argv
         and _flag(argv, "--tools") == ""

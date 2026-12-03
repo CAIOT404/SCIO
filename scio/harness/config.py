@@ -22,6 +22,9 @@ Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 class ProviderConfig(BaseModel):
     adapter: Literal["anthropic", "openai", "fake", "claude_code"]
+    worker_effort: Effort | None = None
+    """The ``claude_code`` provider only: the ``--effort`` of every worker call (session,
+    resume and summary; I-251). The worker refuses to start a call without it."""
 
 
 class ModelConfig(ModelPricing):

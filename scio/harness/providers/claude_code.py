@@ -46,6 +46,18 @@ got the operator's rules ("Never edit its code by hand", I-171). ``--safe-mode``
 CLAUDE.md, skills, plugins, hooks and MCP servers and keeps auth, the model, the built-in
 tools and the permission flags (``claude --help``); ``--bare`` would switch to API-key auth,
 which ADR 0012 rules out."""
+ISOLATED_SETTINGS = ("--setting-sources", "project,local")
+"""Every ``claude`` SCIO starts loads no user settings, only the project's and the local
+settings of its working directory (I-251). ``--safe-mode`` keeps the settings files ("Auth,
+model selection, built-in tools and plugins, and permissions work normally", ``claude
+--help``), so every session loaded the owner's ``~/.claude/settings.json``: its allow
+rules (``Bash(gh pr merge *)`` could run with no prompt), its ``permissions.defaultMode``,
+its ``model`` and its ``effortLevel``. Measured on Claude Code 2.1.335: a new ``-p`` started
+in the user settings' ``auto`` mode without this flag and in ``default`` with it. Every argv
+list that holds :data:`SAFE_MODE` holds these two arguments right after it
+(``tests/unit/test_isolated_settings.py`` scans ``scio/``). The worker passes its effort
+explicitly (``worker_effort`` in ``configs/models.yaml``), since no user ``effortLevel`` reaches
+it any more."""
 STRUCTURED_MAX_TURNS = 3
 """Turns for a ``--json-schema`` call: the answer is a ``StructuredOutput`` tool call that
 Claude Code bounces with a schema error when it misses, and the retry is another turn
@@ -250,6 +262,7 @@ class ClaudeCodeProvider:
             argv = [
                 "-p",
                 SAFE_MODE,
+                *ISOLATED_SETTINGS,  # never the owner's user settings (I-251)
                 "--output-format",
                 "json",
                 "--restricted",
