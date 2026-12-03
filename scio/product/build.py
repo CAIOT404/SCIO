@@ -423,11 +423,13 @@ def switch_clean(ctx: RunContext, branch: str, *, bookkeeping: bool = False) -> 
         for rel in changed
         if carried(rel) and sb.exists(f"{sb.root}/{rel}")
     }
-    _git(ctx, "reset", "-q", "--hard")
-    _git(ctx, "clean", "-fdq")
-    _git(ctx, "checkout", "-q", branch)
-    for rel, text in held.items():
-        sb.write_text(f"{sb.root}/{rel}", text)
+    try:
+        _git(ctx, "reset", "-q", "--hard")
+        _git(ctx, "clean", "-fdq")
+        _git(ctx, "checkout", "-q", branch)
+    finally:  # a failed switch must not lose a hand edit either (guardrail 12)
+        for rel, text in held.items():
+            sb.write_text(f"{sb.root}/{rel}", text)
     return [rel for rel in changed if rel not in held]
 
 
