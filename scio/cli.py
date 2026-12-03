@@ -357,6 +357,36 @@ def _print_build(outcome: Any) -> None:
         print(f"resume with: {_build_resume(s.product_dir, s.thread_id)}")
 
 
+def _stop_event(ctx: RunContext, thread: str, phase: str, payload: Any) -> None:
+    """A paused ``scio build`` or ``scio new``: its ``stop`` event (issue #191), with the
+    stop's kind and node from the thread's phase, the feature it asks about, if any, and the
+    start of its question. Written here and never in the node that asks: LangGraph runs a
+    node's code before ``interrupt()`` again on resume, so it would be written twice."""
+    from scio.product.events import REASON_MAX, append_event, cut, run_events_path, stop_of
+
+    kind, node = stop_of(phase)
+    asked = payload if isinstance(payload, dict) else {}
+    feature = asked.get("feature")
+    append_event(
+        run_events_path(ctx),
+        "stop",
+        thread,
+        stop_kind=kind,  # `kind` is the event's own ("stop")
+        node=node,
+        feature=str(feature) if feature is not None else None,
+        reason=cut(asked.get("question") or "", REASON_MAX),
+    )
+
+
+def _resume_event(ctx: RunContext, thread: str, decision: str | None) -> None:
+    """A command that resumes a paused thread: its ``resume`` event (issue #191). ``decision``
+    None is a rerun without one."""
+    from scio.product.events import DECISION_MAX, append_event, cut, run_events_path
+
+    said = cut(decision, DECISION_MAX) if decision is not None else None
+    append_event(run_events_path(ctx), "resume", thread, decision=said)
+
+
 def _build(args: argparse.Namespace, rec: _Outcome) -> int:
     """``scio build``: start or resume the milestone loop of a bootstrapped product
     (ADR 0011). Without ``--thread``: the thread ``progress.json`` recorded the last milestone
@@ -448,6 +478,10 @@ def _build(args: argparse.Namespace, rec: _Outcome) -> int:
                 "start or resume it, or name the waiting thread with --thread."
             )
         if build_started(ctx):
+            # a rerun without --decision resumes a waiting thread too: at questions_wait it
+            # reads the answers and goes on (ADR 0020), elsewhere it asks again (a new stop)
+            if args.decision is not None or build_waiting(ctx):
+                _resume_event(ctx, thread, args.decision)
             outcome = resume_build(ctx, args.decision)
         else:
             outcome = run_build(ctx, gh_repo=gh_repo)
@@ -473,6 +507,8 @@ def _build(args: argparse.Namespace, rec: _Outcome) -> int:
         ctx.close()
     _print_build(outcome)
     s = outcome.state
+    if outcome.interrupt:
+        _stop_event(ctx, s.thread_id, s.phase, outcome.interrupt)
     return rec.ended(
         0 if s.exit_reason is None else 1,
         thread=s.thread_id,
@@ -621,6 +657,9 @@ def _new(args: argparse.Namespace, rec: _Outcome) -> int:
     )
     try:
         if resuming:
+            # the product graph has no waiting check: a resume with no stop open is ignored
+            # by the readers (scripts/metrics.py pairs a stop with its thread's next resume)
+            _resume_event(ctx, thread, args.decision)
             outcome = resume_product(ctx, args.decision)
         else:
             prompt = args.prompt or f"bootstrap from {args.spec}"
@@ -631,6 +670,8 @@ def _new(args: argparse.Namespace, rec: _Outcome) -> int:
         ctx.close()
     _print_product(outcome)
     s = outcome.state
+    if outcome.interrupt:
+        _stop_event(ctx, s.thread_id, s.phase, outcome.interrupt)
     return rec.ended(
         0 if s.exit_reason is None else 1,
         thread=s.thread_id,
