@@ -316,6 +316,8 @@ def test_the_preflight_call_is_tool_less_safe_mode_and_writes_nothing() -> None:
     assert preflight_argv("m") == [
         "-p",
         "--safe-mode",
+        "--setting-sources",  # I-251: no user settings
+        "project,local",
         "--output-format",
         "json",
         "--restricted",

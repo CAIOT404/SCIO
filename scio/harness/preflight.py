@@ -6,9 +6,10 @@ file. A missing or expired sign-in is then one line and exit 2, before any spend
 a harness stop in the middle of a milestone (I-060 named the problem on the API profile).
 
 The call is ``claude -p`` built as :class:`~scio.harness.providers.claude_code.ClaudeCodeProvider`
-builds a tool-less call: ``--safe-mode``, no tools, one turn, ``--output-format json``, no
-session persistence, and a one-line prompt on stdin. It names no ``--model``: the probe ran
-on the account's default model, the router role's cheaper model has never run through
+builds a tool-less call: ``--safe-mode``, no user settings (I-251), no tools, one turn,
+``--output-format json``, no session persistence, and a one-line prompt on stdin. It names
+no ``--model``: the probe ran on the account's default model, the router role's cheaper
+model has never run through
 ``claude -p`` here (the live ledgers hold the Opus and Sonnet roles only), and a model the
 sign-in could not use would refuse every live command. It goes through the same injectable
 runner, so a test never runs a live ``claude``.
@@ -25,7 +26,12 @@ import json
 from typing import Any
 
 from scio.harness.failures import HarnessError
-from scio.harness.providers.claude_code import SAFE_MODE, ClaudeRunResult, Runner
+from scio.harness.providers.claude_code import (
+    ISOLATED_SETTINGS,
+    SAFE_MODE,
+    ClaudeRunResult,
+    Runner,
+)
 from scio.settings import Settings
 
 PREFLIGHT_PROMPT = "Reply with OK."
@@ -87,6 +93,7 @@ def preflight_argv(model: str | None = None) -> list[str]:
     argv = [
         "-p",
         SAFE_MODE,
+        *ISOLATED_SETTINGS,  # never the owner's user settings (I-251)
         "--output-format",
         "json",
         "--restricted",

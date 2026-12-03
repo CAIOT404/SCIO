@@ -14,6 +14,10 @@ providers:
   # the dollars are an estimate of what the API would have cost, nothing is billed.
   claude_code:
     adapter: claude_code
+    # The --effort of every worker call (coder, debugger, documenter, explorer, and the
+    # summary resume that closes each turn). xhigh is the level the owner's user settings
+    # (effortLevel) gave every worker before I-251, when SCIO's sessions still loaded them.
+    worker_effort: xhigh
 
 models:
   claude-opus-5-5:
